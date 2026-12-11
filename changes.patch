@@ -1,0 +1,1237 @@
+diff --git a/Telegram/Telegram-iOS/en.lproj/Localizable.strings b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
+index ca179ac694..4c2ef1194c 100644
+--- a/Telegram/Telegram-iOS/en.lproj/Localizable.strings
++++ b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
+@@ -17509,6 +17509,10 @@ Error: %8$@";
+ "Chat.Dictation.EnhanceErrorLimit" = "You've reached the AI limit for now. Try again later.";
+ "Chat.Dictation.EnhanceErrorTooLong" = "The text is too long to enhance.";
+ "Chat.Dictation.EnhanceErrorGeneric" = "Couldn't enhance the text. Please try again.";
++"Chat.Dictation.Shorten" = "Shorten";
++"Chat.Dictation.Shortening" = "Shortening…";
++"Chat.Dictation.ShortenNothing" = "There's nothing to cut in this voice message.";
++"Chat.Dictation.ShortenError" = "Couldn't shorten the voice message. Please try again.";
+ 
+ "ChatList.ContextShowUnread" = "Show Unread";
+ "ChatList.UnreadOnlyPanel.ShowAll" = "Show All Chats";
+diff --git a/submodules/TelegramUI/Components/Chat/ChatInputDictation/BUILD b/submodules/TelegramUI/Components/Chat/ChatInputDictation/BUILD
+index a562b7a1f2..cf8e65882a 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatInputDictation/BUILD
++++ b/submodules/TelegramUI/Components/Chat/ChatInputDictation/BUILD
+@@ -69,6 +69,8 @@ swift_library(
+         "//submodules/TelegramUI/Components/GlassBackgroundComponent",
+         "//submodules/TelegramUI/Components/EmojiStatusComponent",
+         "//submodules/TelegramUI/Components/Chat/ChatInputDictationEngine",
++        "//submodules/OpusBinding",
++        "//submodules/AudioWaveform",
+     ],
+     visibility = [
+         "//visibility:public",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationLiveCard.swift b/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationLiveCard.swift
+index 14e55ed3d7..f079619bad 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationLiveCard.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationLiveCard.swift
+@@ -55,8 +55,11 @@ public final class ChatInputDictationLiveCard: UIView {
+         public var recordMore: String
+         public var edit: String
+         public var changeLanguage: String
++        /// Shorten, beside Enhance over a voice draft, and its title while it cuts the voice.
++        public var shorten: String
++        public var shortening: String
+ 
+-        public init(listening: String, paused: String?, enhance: String, send: String, recordMore: String, edit: String, changeLanguage: String) {
++        public init(listening: String, paused: String?, enhance: String, send: String, recordMore: String, edit: String, changeLanguage: String, shorten: String = "Shorten", shortening: String = "Shortening…") {
+             self.listening = listening
+             self.paused = paused
+             self.enhance = enhance
+@@ -64,6 +67,8 @@ public final class ChatInputDictationLiveCard: UIView {
+             self.recordMore = recordMore
+             self.edit = edit
+             self.changeLanguage = changeLanguage
++            self.shorten = shorten
++            self.shortening = shortening
+         }
+     }
+ 
+@@ -76,6 +81,7 @@ public final class ChatInputDictationLiveCard: UIView {
+     /// What VoiceOver finds on the card, top to bottom.
+     enum AccessibilityItem: Equatable {
+         case enhance
++        case shorten
+         case recordMore
+         case text
+         case send
+@@ -84,7 +90,7 @@ public final class ChatInputDictationLiveCard: UIView {
+     /// The card's VoiceOver elements for its state: none while it goes; Enhance and the send button only with text;
+     /// record more once it is in its row (not on its way out of the pause button or back into it); the text while it has
+     /// words or a placeholder to read.
+-    static func accessibilityItems(isDismissing: Bool, isEnhanceVisible: Bool, isRecordMoreSettled: Bool, isTextEmpty: Bool, hasPlaceholder: Bool, isTextSendShown: Bool) -> [AccessibilityItem] {
++    static func accessibilityItems(isDismissing: Bool, isEnhanceVisible: Bool, isRecordMoreSettled: Bool, isTextEmpty: Bool, hasPlaceholder: Bool, isTextSendShown: Bool, isShortenVisible: Bool = false) -> [AccessibilityItem] {
+         if isDismissing {
+             return []
+         }
+@@ -92,6 +98,9 @@ public final class ChatInputDictationLiveCard: UIView {
+         if isEnhanceVisible && !isTextEmpty {
+             items.append(.enhance)
+         }
++        if isShortenVisible && !isTextEmpty {
++            items.append(.shorten)
++        }
+         if isRecordMoreSettled {
+             items.append(.recordMore)
+         }
+@@ -107,6 +116,8 @@ public final class ChatInputDictationLiveCard: UIView {
+     /// A tap on the text, with where in it (the caret goes there in the input field).
+     public var edit: ((_ characterIndex: Int?) -> Void)?
+     public var enhance: (() -> Void)?
++    /// Shorten, over a voice draft: the voice itself is cut down to what is said in it.
++    public var shorten: (() -> Void)?
+     /// A long press on the field: asks the owner for the language menu out of `sourceView`, the field.
+     public var changeLanguage: ((_ sourceView: UIView) -> Void)?
+     /// The send button beside the field, which sends the text instead of the voice.
+@@ -166,6 +177,8 @@ public final class ChatInputDictationLiveCard: UIView {
+     private let caret: UIView
+     /// The field's own Enhance control, without its style menu: it looks the same here as over the input field.
+     private let enhanceButton: ChatInputDictationEnhanceView
++    /// Shorten, beside Enhance in its row, over a voice draft whose words have their times.
++    private let shortenButton: ChatInputDictationShortenButton
+     /// The field's send button, in its glass (so that the glass carries it as it grows and gives under a finger), in the
+     /// column of the composer's own.
+     private let textSendButton: ChatInputDictationLiveTextSendButton
+@@ -226,6 +239,9 @@ public final class ChatInputDictationLiveCard: UIView {
+     private var isDismissing = false
+     /// Enhance is offered once the recording is over (it waits as a draft), not while it is still being heard.
+     private var isEnhanceShown = false
++    /// Shorten is offered (over a voice draft whose words have their times), and while it cuts the voice.
++    private var isShortenShown = false
++    private var isShortening = false
+     /// While it goes down into the input field or comes up out of it: animations of its own move it, and its layout
+     /// holds.
+     private var isMoving = false
+@@ -257,6 +273,8 @@ public final class ChatInputDictationLiveCard: UIView {
+         self.caret.layer.cornerRadius = 1.0
+         self.enhanceButton = ChatInputDictationEnhanceView()
+         self.enhanceButton.showsMenu = false
++        self.shortenButton = ChatInputDictationShortenButton()
++        self.shortenButton.alpha = 0.0
+         self.textSendButton = ChatInputDictationLiveTextSendButton()
+         self.recordMoreButton = ChatInputDictationRecordMoreButton()
+ 
+@@ -272,6 +290,7 @@ public final class ChatInputDictationLiveCard: UIView {
+         self.glass.contentView.addSubview(self.textSendButton)
+         self.addSubview(self.glow)
+         self.addSubview(self.enhanceButton)
++        self.addSubview(self.shortenButton)
+         self.recordMoreButton.alpha = 0.0
+         self.addSubview(self.recordMoreButton)
+         self.recordMoreButton.action = { [weak self] in
+@@ -296,6 +315,9 @@ public final class ChatInputDictationLiveCard: UIView {
+         self.enhanceButton.enhance = { [weak self] in
+             self?.enhance?()
+         }
++        self.shortenButton.action = { [weak self] in
++            self?.shorten?()
++        }
+         self.textSendButton.action = { [weak self] in
+             self?.sendText?()
+         }
+@@ -312,6 +334,9 @@ public final class ChatInputDictationLiveCard: UIView {
+         if self.isEnhanceVisible, !self.isTextEmpty, let result = self.enhanceButton.hitTest(self.convert(point, to: self.enhanceButton), with: event) {
+             return result
+         }
++        if self.isShortenVisible, let result = self.shortenButton.hitTest(self.convert(point, to: self.shortenButton), with: event) {
++            return result
++        }
+         if let result = self.textSendButton.hitTest(self.convert(point, to: self.textSendButton), with: event) {
+             return result
+         }
+@@ -334,6 +359,8 @@ public final class ChatInputDictationLiveCard: UIView {
+                 switch item {
+                 case .enhance:
+                     return self.enhanceButton
++                case .shorten:
++                    return self.shortenButton
+                 case .recordMore:
+                     return self.recordMoreButton
+                 case .text:
+@@ -358,7 +385,8 @@ public final class ChatInputDictationLiveCard: UIView {
+             isRecordMoreSettled: self.isRecordMoreVisible && !self.recordMoreRaised && self.recordMoreAway == nil,
+             isTextEmpty: self.isTextEmpty,
+             hasPlaceholder: !(placeholder ?? "").isEmpty,
+-            isTextSendShown: self.isTextSendShown && self.sendColumnFrame != nil
++            isTextSendShown: self.isTextSendShown && self.sendColumnFrame != nil,
++            isShortenVisible: self.isShortenVisible
+         )
+     }
+ 
+@@ -461,7 +489,7 @@ public final class ChatInputDictationLiveCard: UIView {
+             return 0.0
+         }
+         // With Enhance's row over it once it has one (Enhance, record more): none while the voice is still being heard.
+-        let controlsHeight = (self.isEnhanceVisible || self.isRecordMoreInRow) ? ChatInputDictationLiveCard.controlsSpacing + ChatInputDictationLiveCard.controlHeight : 0.0
++        let controlsHeight = (self.isEnhanceVisible || self.isShortenVisible || self.isRecordMoreInRow) ? ChatInputDictationLiveCard.controlsSpacing + ChatInputDictationLiveCard.controlHeight : 0.0
+         return inputFieldFrame.minY - (self.fieldView.frame.minY - controlsHeight)
+     }
+ 
+@@ -759,6 +787,19 @@ public final class ChatInputDictationLiveCard: UIView {
+             transition.updateFrame(view: self.enhanceButton, frame: enhanceFrame)
+         }
+ 
++        // Shorten: in Enhance's row, after it, as far from it as the field's controls are from each other (in Enhance's
++        // place without AI).
++        let shortenSize = self.shortenButton.update(theme: theme, title: self.isShortening ? texts.shortening : texts.shorten, isProcessing: self.isShortening, transition: transition)
++        let shortenX = self.isEnhanceAvailable ? enhanceFrame.minX + self.enhanceButton.visibleContentFrame.maxX + ChatInputDictationLiveCard.fieldSpacing : fieldFrame.minX
++        let shortenFrame = CGRect(origin: CGPoint(x: shortenX, y: controlsY), size: shortenSize)
++        if self.shortenButton.bounds.size == .zero {
++            self.shortenButton.frame = shortenFrame
++        } else {
++            transition.updateFrame(view: self.shortenButton, frame: shortenFrame)
++        }
++        transition.updateAlpha(layer: self.shortenButton.layer, alpha: self.isShortenVisible ? 1.0 : 0.0)
++        self.shortenButton.isUserInteractionEnabled = self.isShortenVisible
++
+         // The field's send button, in its top trailing corner, in the column of the composer's and as far from the
+         // field's edge as that one is from its own field's. In the field's glass, so laid out in the field.
+         let showsTextSend = self.isTextSendShown && !self.isTextEmpty && self.sendColumnFrame != nil && !self.isDismissing
+@@ -1205,6 +1246,63 @@ public final class ChatInputDictationLiveCard: UIView {
+     private var isEnhanceVisible: Bool {
+         return self.areControlsShown && self.isEnhanceAvailable && self.isEnhanceShown
+     }
++
++    private var isShortenVisible: Bool {
++        return self.areControlsShown && self.isShortenShown && !self.isTextEmpty
++    }
++
++    /// Shorten is offered (a voice draft whose words have their times) or not. It grows out of Enhance's trailing edge
++    /// (out of the field's corner without Enhance), as Enhance grows out of the field's.
++    public func setShortenShown(_ isShown: Bool, animated: Bool) {
++        guard self.isShortenShown != isShown else {
++            return
++        }
++        self.isShortenShown = isShown
++        if !isShown {
++            self.isShortening = false
++        }
++        if self.isMoving || self.isDismissing {
++            self.updateAccessibilityLayout()
++            return
++        }
++        self.relayout(transition: animated ? .animated(duration: 0.2, curve: .easeInOut) : .immediate)
++        if isShown && animated && self.isShortenVisible {
++            let anchorX = self.isEnhanceVisible ? self.enhanceButton.frame.minX + self.enhanceButton.visibleContentFrame.maxX - self.shortenButton.frame.minX : 0.0
++            self.shortenButton.animateIn(anchorX: anchorX)
++        }
++        if animated {
++            self.heightChanged?()
++        }
++        self.updateAccessibilityLayout()
++    }
++
++    /// Shorten is at work: its title says so, and the dictation light comes back to the field with its sheens, as while
++    /// an AI style is applied to the text (setting out at `lightStartTime`, when the words start lighting up with them).
++    /// Done, the light goes as it goes when the voice stops.
++    public func setShortening(_ isShortening: Bool, lightStartTime: Double? = nil) {
++        guard self.isShortening != isShortening else {
++            return
++        }
++        self.isShortening = isShortening
++        if !self.isMoving && !self.isDismissing {
++            self.relayout(transition: .animated(duration: 0.35, curve: .spring))
++        }
++        if isShortening {
++            self.glow.setProcessing(true, lightStartTime: lightStartTime, risesQuickly: true)
++        } else {
++            self.glow.setProcessing(false)
++        }
++        // Over a voice draft the light is out (the voice is no longer heard): it is there only while Shorten works.
++        guard !self.isListening, self.riseShape == nil, !self.isDismissing else {
++            return
++        }
++        let alpha: CGFloat = isShortening ? 1.0 : 0.0
++        for view in [self.glow, self.glow.interiorView] as [UIView] {
++            let from = CGFloat(view.layer.presentation()?.opacity ?? Float(view.alpha))
++            view.alpha = alpha
++            view.layer.animateAlpha(from: from, to: alpha, duration: isShortening ? 0.3 : 0.5)
++        }
++    }
+     /// While Enhance unfolds out of a drop of glass (`ChatInputDictationEnhanceDrop`), which is its glass meanwhile.
+     private var isEnhanceUnfolding = false
+ 
+@@ -1628,6 +1726,13 @@ public final class ChatInputDictationLiveCard: UIView {
+             recordMoreLayer.animateScale(from: 1.0, to: 0.7, duration: 0.3, removeOnCompletion: false)
+             self.recordMoreButton.disappear(transition: .animated(duration: 0.25, curve: .easeInOut))
+         }
++        // Shorten has no counterpart over the input field: it fades where it is.
++        let shortenLayer = self.shortenButton.layer
++        let shortenAlpha = CGFloat(shortenLayer.presentation()?.opacity ?? shortenLayer.opacity)
++        if shortenAlpha > 0.0 {
++            shortenLayer.animateAlpha(from: shortenAlpha, to: 0.0, duration: 0.2, removeOnCompletion: false)
++            shortenLayer.animateScale(from: 1.0, to: 0.8, duration: 0.25, removeOnCompletion: false)
++        }
+         let enhanceLayer = self.enhanceButton.layer
+         // From what it shows now: while the voice is still recorded there is no Enhance, and it must not flash up.
+         let enhanceAlpha = CGFloat(enhanceLayer.presentation()?.opacity ?? enhanceLayer.opacity)
+@@ -1733,10 +1838,14 @@ public final class ChatInputDictationLiveCard: UIView {
+             transition.animatePositionAdditive(layer: self.enhanceButton.layer, offset: enhanceOffset)
+             self.enhanceButton.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.22)
+         }
++        if self.isShortenVisible {
++            self.shortenButton.layer.removeAnimation(forKey: "transform.scale")
++            self.shortenButton.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.22, delay: 0.1)
++        }
+     }
+ 
+     private func settleLayoutAnimations() {
+-        var views: [UIView] = [self.fieldView, self.glass, self.contentView, self.textClip, self.caret, self.enhanceButton, self.textSendButton, self.glow]
++        var views: [UIView] = [self.fieldView, self.glass, self.contentView, self.textClip, self.caret, self.enhanceButton, self.shortenButton, self.textSendButton, self.glow]
+         if let placeholderView = self.placeholder.view {
+             views.append(placeholderView)
+         }
+@@ -1776,7 +1885,7 @@ public final class ChatInputDictationLiveCard: UIView {
+         for view in [self.contentView, self.glow] as [UIView] {
+             view.layer.animateAlpha(from: CGFloat(view.layer.presentation()?.opacity ?? view.layer.opacity), to: 0.0, duration: 0.2, removeOnCompletion: false)
+         }
+-        for view in [self.fieldView, self.enhanceButton] as [UIView] {
++        for view in [self.fieldView, self.enhanceButton, self.shortenButton] as [UIView] {
+             view.layer.animateScale(from: 1.0, to: 0.94, duration: 0.3, removeOnCompletion: false)
+             view.layer.animatePosition(from: CGPoint(), to: CGPoint(x: 0.0, y: 8.0), duration: 0.3, removeOnCompletion: false, additive: true)
+         }
+diff --git a/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationShorten.swift b/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationShorten.swift
+new file mode 100644
+index 0000000000..c6287c351b
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationShorten.swift
+@@ -0,0 +1,403 @@
++import Foundation
++import ChatInputDictationEngine
++import OpusBinding
++import AudioWaveform
++
++// Shorten: a voice draft written out live (`ChatInputDictationLiveCard`) is cut down to what is said in it. The filler
++// words, the repeats and the long pauses go from the voice itself, not only from its text: the message is still sent as
++// a voice message, and it takes less time to listen to.
++//
++// What goes is decided word by word: each word of the transcript has the times it was said at
++// (`DictationTranscript.Segment`). The AI's "voice" style (what Enhance does without a style) cleans the transcript up;
++// a word it dropped goes, a word it rewrote stays, since the voice says what it says. Without the AI's text, filler words
++// and a word said twice in a row go. Between the words that stay a pause is kept, as long as a natural one.
++
++/// What Shorten cuts from a voice draft.
++public struct ChatInputDictationShortenPlan: Equatable {
++    /// The words that go, as indices in the transcript's segments.
++    public var removed: Set<Int>
++    /// The parts of the recording that stay, in order, in seconds.
++    public var kept: [Range<Double>]
++    /// How long the voice is now (the part its trim handles keep) and how long it will be.
++    public var duration: Double
++    public var shortenedDuration: Double
++
++    public init(removed: Set<Int>, kept: [Range<Double>], duration: Double, shortenedDuration: Double) {
++        self.removed = removed
++        self.kept = kept
++        self.duration = duration
++        self.shortenedDuration = shortenedDuration
++    }
++}
++
++/// The numbers the cut is made with.
++enum ChatInputDictationShortenTiming {
++    /// Where words went, the words on either side are joined as two words said one after the other are; after a comma
++    /// and after a sentence the pause is longer, as it is when one speaks.
++    static let wordPause: Double = 0.14
++    static let commaPause: Double = 0.24
++    static let sentencePause: Double = 0.36
++    /// A pause longer than this is a pause to think: it is shortened to `thinkingPause`.
++    static let longPause: Double = 0.7
++    static let thinkingPause: Double = 0.36
++    /// Kept before the first word (the breath in) and after the last one (its sound dying away).
++    static let leadIn: Double = 0.15
++    static let leadOut: Double = 0.25
++    /// Recognizers place a word's edges only roughly: at least this much of a pause stays on either side of a word kept.
++    static let edgeMargin: Double = 0.06
++    /// A cut shorter than this is not made.
++    static let minimumCut: Double = 0.08
++    /// Shorten is offered for this much saved, at least.
++    static let minimumSaving: Double = 0.8
++    /// A run of words the AI dropped that is longer than this is what was said, not a filler: it stays.
++    static let maximumDroppedRun = 5
++    /// An AI text that drops more than this share of the words has summed the voice up rather than cleaned it: the rules
++    /// decide instead.
++    static let maximumDroppedShare: Double = 0.4
++}
++
++/// Words that say nothing, alone or in pairs, as Shorten's rules know them (lower-cased).
++private let chatInputDictationShortenFillers: Set<String> = [
++    "um", "umm", "uh", "uhh", "uhm", "er", "erm", "ah", "eh", "hmm", "mm", "mhm",
++    "э", "ээ", "эм", "эээ", "мм", "ммм", "ну", "типа", "короче"
++]
++private let chatInputDictationShortenFillerPairs: Set<String> = [
++    "you know", "i mean", "как бы", "в общем", "это самое", "так сказать"
++]
++
++/// A word as words are compared: lower-cased, its letters and digits only.
++func chatInputDictationShortenToken(_ word: String) -> String {
++    return String(word.lowercased().filter { $0.isLetter || $0.isNumber })
++}
++
++/// The positions in `words` that `cleaned` leaves out. The two are lined up word by word (their longest common
++/// subsequence). Between two words they share, the words of `words` with no counterpart go only where nothing stands in
++/// their place in `cleaned` (they were dropped); where something does, they were rewritten, and they stay.
++func chatInputDictationShortenDropped(words: [String], cleaned: [String]) -> Set<Int> {
++    let n = words.count
++    let m = cleaned.count
++    guard n > 0 else {
++        return []
++    }
++    // lengths[i][j]: how many words words[i...] and cleaned[j...] share, in order.
++    var lengths = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
++    if m > 0 {
++        for i in stride(from: n - 1, through: 0, by: -1) {
++            for j in stride(from: m - 1, through: 0, by: -1) {
++                if words[i] == cleaned[j] {
++                    lengths[i][j] = lengths[i + 1][j + 1] + 1
++                } else {
++                    lengths[i][j] = max(lengths[i + 1][j], lengths[i][j + 1])
++                }
++            }
++        }
++    }
++    var dropped = Set<Int>()
++    var run: [Int] = []
++    var isRewritten = false
++    func closeRun() {
++        if !isRewritten && run.count <= ChatInputDictationShortenTiming.maximumDroppedRun {
++            dropped.formUnion(run)
++        }
++        run = []
++        isRewritten = false
++    }
++    var i = 0
++    var j = 0
++    while i < n {
++        if j < m && words[i] == cleaned[j] {
++            closeRun()
++            i += 1
++            j += 1
++        } else if j < m && lengths[i][j + 1] >= lengths[i + 1][j] {
++            // A word of the AI's own between the two shared words: what is there was rewritten.
++            isRewritten = true
++            j += 1
++        } else {
++            run.append(i)
++            i += 1
++        }
++    }
++    if j < m {
++        isRewritten = true
++    }
++    closeRun()
++    return dropped
++}
++
++/// The positions in `words` (tokens) that the rules take out: filler words, alone or in pairs, and a word or a pair of
++/// words said again at once (the first time goes).
++func chatInputDictationShortenRuleDropped(words: [String]) -> Set<Int> {
++    var dropped = Set<Int>()
++    var index = 0
++    while index < words.count {
++        let word = words[index]
++        if index + 1 < words.count, chatInputDictationShortenFillerPairs.contains(word + " " + words[index + 1]) {
++            dropped.formUnion([index, index + 1])
++            index += 2
++            continue
++        }
++        if chatInputDictationShortenFillers.contains(word) {
++            dropped.insert(index)
++        } else if index + 1 < words.count, words[index + 1] == word, !word.isEmpty {
++            dropped.insert(index)
++        } else if index + 3 < words.count, words[index] == words[index + 2], words[index + 1] == words[index + 3] {
++            dropped.formUnion([index, index + 1])
++            index += 2
++            continue
++        }
++        index += 1
++    }
++    return dropped
++}
++
++/// What Shorten does to a voice draft of `duration` seconds whose words are `transcript`'s, `trimRange` the part its
++/// trim handles keep (nil: all of it). `cleanedText` is the AI's clean copy of the text shown (nil: the rules decide).
++/// Nil when there is too little to cut.
++public func chatInputDictationShortenPlan(transcript: DictationTranscript, cleanedText: String?, trimRange: Range<Double>?, duration: Double) -> ChatInputDictationShortenPlan? {
++    let text = transcript.text as NSString
++    let start = max(0.0, trimRange?.lowerBound ?? 0.0)
++    let end = min(duration, trimRange?.upperBound ?? duration)
++    guard end > start else {
++        return nil
++    }
++    // The words in play: those whose middle is inside the part kept, as the live card shows them.
++    var indices: [Int] = []
++    var tokens: [String] = []
++    for (index, segment) in transcript.segments.enumerated() {
++        guard NSMaxRange(segment.range) <= text.length else {
++            continue
++        }
++        let middle = (segment.start + segment.end) * 0.5
++        guard middle >= start && middle <= end else {
++            continue
++        }
++        indices.append(index)
++        tokens.append(chatInputDictationShortenToken(text.substring(with: segment.range)))
++    }
++    guard !indices.isEmpty else {
++        return nil
++    }
++
++    var droppedPositions: Set<Int>
++    if let cleanedText {
++        let cleaned = cleanedText.components(separatedBy: .whitespacesAndNewlines).map(chatInputDictationShortenToken).filter { !$0.isEmpty }
++        droppedPositions = chatInputDictationShortenDropped(words: tokens, cleaned: cleaned)
++        if Double(droppedPositions.count) > Double(tokens.count) * ChatInputDictationShortenTiming.maximumDroppedShare {
++            droppedPositions = chatInputDictationShortenRuleDropped(words: tokens)
++        }
++    } else {
++        droppedPositions = chatInputDictationShortenRuleDropped(words: tokens)
++    }
++    // A word that is only punctuation to the recognizer has nothing to say: it never decides a cut.
++    for (position, token) in tokens.enumerated() where token.isEmpty {
++        droppedPositions.remove(position)
++    }
++
++    let keptPositions = (0 ..< indices.count).filter { !droppedPositions.contains($0) }
++    guard let firstKept = keptPositions.first, let lastKept = keptPositions.last else {
++        return nil
++    }
++    let segments = transcript.segments
++
++    var kept: [Range<Double>] = []
++    var rangeStart = max(start, segments[indices[firstKept]].start - ChatInputDictationShortenTiming.leadIn)
++    for (previous, next) in zip(keptPositions, keptPositions.dropFirst()) {
++        let a = segments[indices[previous]]
++        let b = segments[indices[next]]
++        let gap = b.start - a.end
++        let removed = (previous + 1 ..< next).map { segments[indices[$0]] }
++        var target: Double?
++        if !removed.isEmpty {
++            // What the words that went leave between those that stay: a pause, as long as the punctuation says.
++            let between = text.substring(with: NSRange(location: NSMaxRange(a.range), length: max(0, b.range.location - NSMaxRange(a.range))))
++            if between.rangeOfCharacter(from: CharacterSet(charactersIn: ".!?;:…")) != nil {
++                target = ChatInputDictationShortenTiming.sentencePause
++            } else if between.contains(",") {
++                target = ChatInputDictationShortenTiming.commaPause
++            } else {
++                target = ChatInputDictationShortenTiming.wordPause
++            }
++        } else if gap > ChatInputDictationShortenTiming.longPause {
++            target = ChatInputDictationShortenTiming.thinkingPause
++        }
++        guard let pause = target, gap - pause >= ChatInputDictationShortenTiming.minimumCut else {
++            continue
++        }
++        // Half of the pause after the word before, half before the word after; with words cut out right against them,
++        // the cut goes up to their edges.
++        var after = max(pause * 0.5, ChatInputDictationShortenTiming.edgeMargin)
++        var before = after
++        if let first = removed.first {
++            after = min(after, max(0.0, first.start - a.end))
++        }
++        if let last = removed.last {
++            before = min(before, max(0.0, b.start - last.end))
++        }
++        let cutStart = a.end + after
++        let cutEnd = b.start - before
++        guard cutEnd - cutStart >= ChatInputDictationShortenTiming.minimumCut else {
++            continue
++        }
++        kept.append(rangeStart ..< cutStart)
++        rangeStart = cutEnd
++    }
++    let rangeEnd = min(end, segments[indices[lastKept]].end + ChatInputDictationShortenTiming.leadOut)
++    if rangeEnd > rangeStart {
++        kept.append(rangeStart ..< rangeEnd)
++    }
++
++    let length = end - start
++    let shortenedLength = kept.reduce(0.0, { $0 + ($1.upperBound - $1.lowerBound) })
++    guard length - shortenedLength >= ChatInputDictationShortenTiming.minimumSaving else {
++        return nil
++    }
++    return ChatInputDictationShortenPlan(removed: Set(droppedPositions.map { indices[$0] }), kept: kept, duration: length, shortenedDuration: shortenedLength)
++}
++
++/// Where a moment of the recording is once only `kept` of it stays: a moment inside a cut is where the cut is.
++public func chatInputDictationShortenedTime(_ time: Double, kept: [Range<Double>]) -> Double {
++    var result = 0.0
++    for range in kept {
++        if time <= range.lowerBound {
++            break
++        }
++        result += min(time, range.upperBound) - range.lowerBound
++    }
++    return result
++}
++
++/// A voice draft cut by Shorten: an Ogg Opus stream as the recorder writes one, its length, its waveform (the 5-bit
++/// bitstream of a voice message) and its encoder's state, which lets the recording go on from it.
++public struct ChatInputDictationShortenedVoice {
++    public var data: Data
++    public var duration: Double
++    public var waveform: Data
++    public var resumeData: Data?
++}
++
++/// The recording at `path` (Ogg Opus, as `ManagedAudioRecorder` writes it) with only `kept` of it, its pieces joined
++/// with short fades so that no cut clicks, encoded again as the recorder encodes. Decoding and encoding a voice takes a
++/// while: call it off the main queue.
++public func chatInputDictationCutVoice(path: String, kept: [Range<Double>]) -> ChatInputDictationShortenedVoice? {
++    // As the recorder records: 48 kHz, mono, 16 bits, 20 ms a frame.
++    let sampleRate = 48000.0
++    let frameSamples = 960
++    // 8 ms in and out of every piece.
++    let fadeSamples = 384
++
++    let ranges: [Range<Int>] = kept.compactMap { range in
++        let lower = max(0, Int((range.lowerBound * sampleRate).rounded()))
++        let upper = Int((range.upperBound * sampleRate).rounded())
++        return upper > lower ? lower ..< upper : nil
++    }
++    guard !ranges.isEmpty, let reader = OggOpusReader(path: path) else {
++        return nil
++    }
++    let dataItem = TGDataItem()
++    let writer = TGOggOpusWriter()
++    guard writer.begin(with: dataItem) else {
++        return nil
++    }
++
++    var frame = [Int16](repeating: 0, count: frameSamples)
++    var frameFill = 0
++    // The loudest sample of each frame written, for the waveform.
++    var framePeaks: [Int16] = []
++    var didFail = false
++    func writeFrame() {
++        var peak: Int16 = 0
++        for sample in frame {
++            let magnitude = sample == Int16.min ? Int16.max : abs(sample)
++            if magnitude > peak {
++                peak = magnitude
++            }
++        }
++        framePeaks.append(peak)
++        let written = frame.withUnsafeMutableBytes { bytes -> Bool in
++            return writer.writeFrame(bytes.baseAddress!.assumingMemoryBound(to: UInt8.self), frameByteCount: UInt(bytes.count))
++        }
++        if !written {
++            didFail = true
++        }
++        frameFill = 0
++    }
++
++    let bufferSamples = 9600
++    var buffer = [Int16](repeating: 0, count: bufferSamples)
++    var position = 0
++    var rangeIndex = 0
++    while rangeIndex < ranges.count && !didFail {
++        let read = Int(buffer.withUnsafeMutableBytes { bytes -> Int32 in
++            return reader.read(bytes.baseAddress!, bufSize: Int32(bufferSamples))
++        })
++        if read <= 0 {
++            break
++        }
++        for offset in 0 ..< read {
++            let sourceIndex = position + offset
++            while rangeIndex < ranges.count && sourceIndex >= ranges[rangeIndex].upperBound {
++                rangeIndex += 1
++            }
++            guard rangeIndex < ranges.count else {
++                break
++            }
++            let range = ranges[rangeIndex]
++            guard sourceIndex >= range.lowerBound else {
++                continue
++            }
++            var sample = buffer[offset]
++            let edge = min(sourceIndex - range.lowerBound, range.upperBound - 1 - sourceIndex)
++            if edge < fadeSamples {
++                sample = Int16(Float(sample) * Float(edge) / Float(fadeSamples))
++            }
++            frame[frameFill] = sample
++            frameFill += 1
++            if frameFill == frameSamples {
++                writeFrame()
++            }
++        }
++        position += read
++    }
++    if frameFill > 0 && !didFail {
++        // The last frame, filled out with silence.
++        for index in frameFill ..< frameSamples {
++            frame[index] = 0
++        }
++        writeFrame()
++    }
++    guard !didFail, !framePeaks.isEmpty else {
++        return nil
++    }
++
++    // The encoder's state, as the recorder keeps it for a recording that goes on, taken before the stream is finished.
++    var resumeData: Data?
++    if let state = writer.pause() as? [String: Any] {
++        resumeData = try? JSONSerialization.data(withJSONObject: state, options: [])
++    }
++    guard writer.writeFrame(nil, frameByteCount: 0), let data = dataItem.data() else {
++        return nil
++    }
++    return ChatInputDictationShortenedVoice(data: data, duration: writer.encodedDuration(), waveform: chatInputDictationVoiceWaveform(framePeaks: framePeaks), resumeData: resumeData)
++}
++
++/// A voice message's waveform from the loudest sample of each of its frames, made as `ManagedAudioRecorder` makes one:
++/// 100 bars, the loudest of their frames, scaled against 1.8 times their average (2500 at least) to 0...31.
++func chatInputDictationVoiceWaveform(framePeaks: [Int16]) -> Data {
++    let count = 100
++    var bars = [Int16](repeating: 0, count: count)
++    for (index, peak) in framePeaks.enumerated() {
++        let bar = index * count / framePeaks.count
++        if bars[bar] < peak {
++            bars[bar] = peak
++        }
++    }
++    let sum = bars.reduce(Int64(0), { $0 + Int64($1) })
++    let calculatedPeak = max(Int64(2500), Int64(Double(sum) * 1.8 / Double(count)))
++    for index in 0 ..< count {
++        let value = min(Int64(bars[index]), calculatedPeak) * 31 / calculatedPeak
++        bars[index] = Int16(clamping: min(31, value))
++    }
++    let samples = bars.withUnsafeBytes { Data($0) }
++    return AudioWaveform(samples: samples, peak: 31).makeBitstream()
++}
+diff --git a/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationShortenButton.swift b/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationShortenButton.swift
+new file mode 100644
+index 0000000000..aaa538f2c5
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ChatInputDictation/Sources/ChatInputDictationShortenButton.swift
+@@ -0,0 +1,144 @@
++import Foundation
++import UIKit
++import Display
++import ComponentFlow
++import TelegramPresentationData
++import GlassBackgroundComponent
++
++/// Shorten, beside Enhance over a voice draft (`ChatInputDictationLiveCard`): a glass capsule as Enhance is, with scissors
++/// and its title in Enhance's type. While the voice is being cut, the title says so and pulses, as Enhance's does while
++/// the text is rewritten.
++final class ChatInputDictationShortenButton: UIView {
++    private static let height: CGFloat = 40.0
++
++    var action: (() -> Void)?
++
++    private let background: GlassBackgroundView
++    /// What the glass shows, apart from the glass's own content view, whose alpha the glass resets on every update.
++    private let contentContainer: UIView
++    private let icon: UIImageView
++    private let titleLabel: ImmediateTextView
++    private let button: HighlightTrackingButton
++    private var theme: PresentationTheme?
++
++    override init(frame: CGRect) {
++        self.background = GlassBackgroundView()
++        self.contentContainer = UIView()
++        self.contentContainer.isUserInteractionEnabled = false
++        self.icon = UIImageView()
++        self.titleLabel = ImmediateTextView()
++        self.button = HighlightTrackingButton()
++
++        super.init(frame: frame)
++
++        self.addSubview(self.background)
++        self.background.contentView.addSubview(self.contentContainer)
++        self.contentContainer.addSubview(self.icon)
++        self.contentContainer.addSubview(self.titleLabel)
++        self.background.contentView.addSubview(self.button)
++
++        self.button.addTarget(self, action: #selector(self.pressed), for: .touchUpInside)
++        self.button.highligthedChanged = { [weak self] highlighted in
++            guard let self else {
++                return
++            }
++            let transition: ContainedViewLayoutTransition = highlighted ? .immediate : .animated(duration: 0.2, curve: .easeInOut)
++            transition.updateAlpha(layer: self.contentContainer.layer, alpha: highlighted ? 0.55 : 1.0)
++        }
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
++        guard self.alpha > 0.01, self.isUserInteractionEnabled, self.background.frame.contains(point) else {
++            return nil
++        }
++        // While it works it takes the touch and does nothing with it, rather than letting it through to the chat.
++        return self.button.isUserInteractionEnabled ? self.button : self
++    }
++
++    @objc private func pressed() {
++        self.action?()
++    }
++
++    /// Lays it out and returns its size. Like Enhance, it is anchored at its bottom leading corner.
++    func update(theme: PresentationTheme, title: String, isProcessing: Bool, transition: ContainedViewLayoutTransition) -> CGSize {
++        let height = ChatInputDictationShortenButton.height
++        let textColor = theme.chat.inputPanel.primaryTextColor
++        if self.theme !== theme {
++            self.theme = theme
++            self.icon.image = UIImage(systemName: "scissors", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15.0, weight: .semibold))?.withRenderingMode(.alwaysTemplate)
++        }
++        // In the title's color, as Enhance's glyph is.
++        self.icon.tintColor = textColor
++
++        // A new title takes the old one's place through a crossfade, as on Enhance.
++        var titleSnapshot: UIView?
++        if let previousTitle = self.titleLabel.attributedText?.string, previousTitle != title, transition.isAnimated {
++            titleSnapshot = self.titleLabel.snapshotView(afterScreenUpdates: false)
++        }
++        self.titleLabel.attributedText = NSAttributedString(string: title, font: Font.semibold(15.0), textColor: textColor)
++        let titleSize = self.titleLabel.updateLayout(CGSize(width: 220.0, height: height))
++
++        // [✂ Shorten], in Enhance's measures: 12 before the glyph's 24-point box, 6 after it, 13 after the title.
++        let iconBoxSize = CGSize(width: 24.0, height: 24.0)
++        let leftInset: CGFloat = 12.0
++        let size = CGSize(width: leftInset + iconBoxSize.width + 6.0 + titleSize.width + 13.0, height: height)
++
++        let glassFrame = CGRect(origin: CGPoint(), size: size)
++        transition.updateFrame(view: self.background, frame: glassFrame)
++        transition.updateFrame(view: self.contentContainer, frame: glassFrame)
++        self.background.update(size: size, cornerRadius: height * 0.5, isDark: theme.overallDarkAppearance, tintColor: .init(kind: .panel), isInteractive: true, transition: ComponentTransition(transition))
++        self.button.frame = glassFrame
++
++        let iconBox = CGRect(x: leftInset, y: floor((height - iconBoxSize.height) * 0.5), width: iconBoxSize.width, height: iconBoxSize.height)
++        if let image = self.icon.image {
++            transition.updateFrame(view: self.icon, frame: image.size.centered(in: iconBox))
++        }
++        let titleFrame = CGRect(origin: CGPoint(x: iconBox.maxX + 6.0, y: floor((height - titleSize.height) * 0.5)), size: titleSize)
++        if let titleSnapshot {
++            titleSnapshot.frame = self.titleLabel.frame
++            self.contentContainer.insertSubview(titleSnapshot, aboveSubview: self.titleLabel)
++            titleSnapshot.layer.animateAlpha(from: CGFloat(self.titleLabel.layer.presentation()?.opacity ?? 1.0), to: 0.0, duration: 0.16, removeOnCompletion: false, completion: { [weak titleSnapshot] _ in
++                titleSnapshot?.removeFromSuperview()
++            })
++            self.titleLabel.frame = titleFrame
++            self.titleLabel.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.22)
++        } else {
++            transition.updateFrame(view: self.titleLabel, frame: titleFrame)
++        }
++
++        self.button.isUserInteractionEnabled = !isProcessing
++        // VoiceOver reads it by its title ("Shorten", "Shortening…" while it can't be pressed).
++        self.button.accessibilityLabel = title
++        self.button.accessibilityTraits = isProcessing ? [.button, .notEnabled, .updatesFrequently] : .button
++
++        if isProcessing {
++            if self.titleLabel.layer.animation(forKey: "processing") == nil {
++                let pulse = CABasicAnimation(keyPath: "opacity")
++                pulse.fromValue = 1.0 as NSNumber
++                pulse.toValue = 0.45 as NSNumber
++                pulse.duration = 0.7
++                pulse.autoreverses = true
++                pulse.repeatCount = .infinity
++                self.titleLabel.layer.add(pulse, forKey: "processing")
++            }
++        } else {
++            self.titleLabel.layer.removeAnimation(forKey: "processing")
++        }
++        return size
++    }
++
++    /// It grows out of the trailing edge of Enhance (`anchorX`, in its own coordinates) and comes to rest without
++    /// bouncing past its place, as Enhance grows out of the field's corner.
++    func animateIn(anchorX: CGFloat) {
++        let view = self.background
++        let anchor = CGPoint(x: anchorX, y: view.frame.midY)
++        view.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.2)
++        view.layer.animateSpring(from: 0.5 as NSNumber, to: 1.0 as NSNumber, keyPath: "transform.scale", duration: 0.5, damping: 120.0)
++        let offset = CGPoint(x: (anchor.x - view.center.x) * 0.5, y: (anchor.y - view.center.y) * 0.5)
++        view.layer.animateSpring(from: NSValue(cgPoint: offset), to: NSValue(cgPoint: CGPoint()), keyPath: "position", duration: 0.5, damping: 120.0, additive: true)
++    }
++}
+diff --git a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/BUILD b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/BUILD
+index 9248198097..d763de47cc 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/BUILD
++++ b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/BUILD
+@@ -40,6 +40,7 @@ swift_library(
+         "//submodules/Pasteboard",
+         "//submodules/ChatPresentationInterfaceState",
+         "//submodules/ChatInterfaceState:ChatInterfaceState",
++        "//submodules/AudioWaveform",
+         "//submodules/ManagedAnimationNode",
+         "//submodules/TelegramUI/Components/EditableChatTextNode",
+         "//submodules/TelegramUI/Components/EmojiTextAttachmentView",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictation.swift b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictation.swift
+index 1e40951f3a..c7e5756862 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictation.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictation.swift
+@@ -320,6 +320,11 @@ final class ChatTextInputPanelDictation {
+         var recordingFieldMinX: CGFloat?
+         var recordingFieldMaxX: CGFloat?
+         var keepsRecordingWidth = false
++        /// Shorten (`shortenLive`): offered, at work, done (the voice is cut once).
++        var didShowShorten = false
++        var isShortening = false
++        var didShorten = false
++        let shortenDisposable = MetaDisposable()
+ 
+         init(recorder: ManagedAudioRecorder, source: ChatInputDictationRecordingTap, card: ChatInputDictationLiveCard, languages: ChatInputDictationLanguages) {
+             self.recorder = recorder
+@@ -330,6 +335,7 @@ final class ChatTextInputPanelDictation {
+ 
+         deinit {
+             self.session?.cancel()
++            self.shortenDisposable.dispose()
+         }
+     }
+ 
+diff --git a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictationLive.swift b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictationLive.swift
+index 6ab5266dce..c1e53a8ad2 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictationLive.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictationLive.swift
+@@ -34,7 +34,8 @@ extension ChatTextInputPanelDictation {
+         if hasDraft {
+             live.hasSeenDraft = true
+             live.draftDuration = duration
+-            if !live.hasTrimFromHandles, live.trimRange != trimRange {
++            // The draft Shorten puts in has no trim: the card's words are made the new voice's once they have landed.
++            if !live.hasTrimFromHandles, !live.isShortening, live.trimRange != trimRange {
+                 live.trimRange = trimRange
+                 self.showLiveText(live, crossfade: true)
+             }
+@@ -350,6 +351,11 @@ extension ChatTextInputPanelDictation {
+                 self?.takeLiveIntoField(enhancing: true)
+             }
+         }
++        card.shorten = { [weak self, weak live] in
++            self?.performLiveAction(live) { [weak self] in
++                self?.shortenLive()
++            }
++        }
+         card.changeLanguage = { [weak self] sourceView in
+             self?.presentLanguageMenu(sourceView: sourceView)
+         }
+@@ -473,12 +479,14 @@ extension ChatTextInputPanelDictation {
+             self.layoutLive(transition: .immediate)
+             live.card.showTextSend(byDrop: false, animated: live.card.window != nil)
+         }
+-        // The recording can go on from here, as from the composer's own button the field covers.
+-        live.card.setRecordMoreShown(true, animated: live.card.window != nil)
++        // The recording can go on from here, as from the composer's own button the field covers (not from a voice
++        // Shorten has cut).
++        live.card.setRecordMoreShown(!live.didShorten, animated: live.card.window != nil)
+         if !live.didShowEnhance {
+             live.didShowEnhance = true
+             self.raiseLiveEnhance(live)
+         }
++        self.showLiveShortenIfNeeded(live)
+     }
+ 
+     private func raiseLiveEnhance(_ live: Live) {
+@@ -706,6 +714,8 @@ extension ChatTextInputPanelDictation {
+                 // The download line goes from an empty card.
+                 self.layoutLive(transition: .immediate)
+             }
++            // Every word has its times now: Shorten can follow them.
++            self.showLiveShortenIfNeeded(live)
+         }
+         session.failed = { [weak self, weak live, weak session] failure in
+             guard let self, let live, self.live === live, live.session === session else {
+@@ -811,7 +821,7 @@ extension ChatTextInputPanelDictation {
+     /// over the new (`chatInputDictationFadeOutText`), which is there at once at full strength, so the words both share
+     /// don't dim. While the handles are being dragged every word shows, those they cut off selected (a final text that
+     /// came in meanwhile has words of its own).
+-    private func showLiveText(_ live: Live, crossfade: Bool) {
++    func showLiveText(_ live: Live, crossfade: Bool) {
+         self.landLiveWords(live, animated: false)
+         let kept = chatInputDictationKeptSegments(live.transcript, trimRange: live.trimRange)
+         live.displayedSegments = live.isTrimming ? nil : kept
+@@ -844,7 +854,7 @@ extension ChatTextInputPanelDictation {
+ 
+     /// Selects the words the trim handles are cutting off as text is selected: one stretch for each run of them, the
+     /// spaces and punctuation between them included, on the selection's tinted ground; the words keep their color.
+-    private func setLiveHighlights(_ live: Live, segments: Set<Int>) {
++    func setLiveHighlights(_ live: Live, segments: Set<Int>) {
+         guard let theme = self.panel?.presentationInterfaceState?.theme else {
+             return
+         }
+@@ -876,8 +886,9 @@ extension ChatTextInputPanelDictation {
+         self.applyLiveColors(live)
+     }
+ 
+-    /// The trim handles were let go: the selected words lift off and dissolve, then the rest closes up.
+-    private func deleteLiveWords(_ live: Live, removed: Set<Int>) {
++    /// The trim handles were let go (or Shorten cut the words): the selected words lift off and dissolve, then the rest
++    /// closes up, to `kept` when given (else to what the trim handles keep).
++    func deleteLiveWords(_ live: Live, removed: Set<Int>, keeping kept: Set<Int>? = nil) {
+         let ranges = removed.compactMap { live.displayedWordRanges[$0] }
+         let textView = live.text.textView
+         // Words still on their way back (the handles let go of at once) go from where they are.
+@@ -913,7 +924,7 @@ extension ChatTextInputPanelDictation {
+             guard let self, let live, self.live === live, !live.isTrimming else {
+                 return
+             }
+-            self.reflowLiveText(live, to: chatInputDictationKeptSegments(live.transcript, trimRange: live.trimRange))
++            self.reflowLiveText(live, to: kept ?? chatInputDictationKeptSegments(live.transcript, trimRange: live.trimRange))
+         })
+     }
+ 
+@@ -1967,7 +1978,7 @@ extension ChatTextInputPanelDictation {
+             listening = strings.Chat_Dictation_Listening
+         }
+         // A paused card with no text says nothing, unless its models are still on their way.
+-        let texts = ChatInputDictationLiveCard.Texts(listening: listening, paused: live.downloadProgress != nil ? listening : nil, enhance: strings.Chat_Dictation_Enhance, send: strings.MediaPicker_Send, recordMore: strings.VoiceOver_Recording_RecordMore, edit: strings.Common_Edit, changeLanguage: strings.Translate_ChangeLanguage)
++        let texts = ChatInputDictationLiveCard.Texts(listening: listening, paused: live.downloadProgress != nil ? listening : nil, enhance: strings.Chat_Dictation_Enhance, send: strings.MediaPicker_Send, recordMore: strings.VoiceOver_Recording_RecordMore, edit: strings.Common_Edit, changeLanguage: strings.Translate_ChangeLanguage, shorten: strings.Chat_Dictation_Shorten, shortening: strings.Chat_Dictation_Shortening)
+         // As wide as the field, short of the recording's blob, which spreads round the microphone while the voice is
+         // heard. Over a voice draft there is no blob: the field is as wide as the input field, its send button in it in
+         // the composer's column (the microphone's frame is no guide there: until the draft is in, it is still where the
+diff --git a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictationShorten.swift b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictationShorten.swift
+new file mode 100644
+index 0000000000..b096e35e50
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelDictationShorten.swift
+@@ -0,0 +1,217 @@
++import Foundation
++import UIKit
++import Display
++import SwiftSignalKit
++import TelegramCore
++import TelegramPresentationData
++import AccountContext
++import ChatPresentationInterfaceState
++import ChatInterfaceState
++import ChatInputDictation
++import AudioWaveform
++
++/// Shorten is offered over a voice draft at least this long (seconds).
++private let chatInputDictationShortenMinimumDuration: Double = 8.0
++
++/// What came of a cut.
++private enum ChatInputDictationShortenOutcome {
++    case shortened(ChatInputDictationShortenPlan, ChatInputDictationShortenedVoice)
++    /// The voice is to the point already: too little to cut.
++    case nothingToCut
++    /// The voice could not be read or written.
++    case failed
++}
++
++/// Shorten, over a voice draft written out live (`ChatInputDictationLiveCard`): the voice itself is cut down to what is
++/// said in it. The AI cleans the transcript up ("voice", Enhance's own tone without a style: filler words and repeats
++/// go); the words it dropped and the long pauses are cut from the recording (`chatInputDictationShortenPlan`,
++/// `chatInputDictationCutVoice`), and the draft becomes the shorter voice. The words that go are selected first, as the
++/// trim handles select the words they cut off, then dissolve as the rest closes up, while the draft's waveform and length
++/// change to the new voice's. It is still sent as a voice message.
++extension ChatTextInputPanelDictation {
++    /// Offered once per recording, over its voice draft, once the recognizer has written its last word (the cut follows
++    /// the words' times), for a voice long enough for a cut to be worth it.
++    func showLiveShortenIfNeeded(_ live: Live) {
++        guard !live.didShowShorten, !live.didShorten, live.isRecordingOver, live.hasSeenDraft, live.session == nil, !live.transcript.segments.isEmpty, let duration = live.draftDuration, duration >= chatInputDictationShortenMinimumDuration else {
++            return
++        }
++        live.didShowShorten = true
++        live.card.setShortenShown(true, animated: live.card.window != nil)
++    }
++
++    /// The tap on Shorten: the light runs through the field and its words while the voice is cut.
++    func shortenLive() {
++        guard let live = self.live, live.isRecordingOver, live.session == nil, !live.isShortening, !live.didShorten, !live.isTrimming else {
++            return
++        }
++        live.isShortening = true
++        self.haptic.impact(.light)
++        let lightStartTime = CACurrentMediaTime()
++        live.card.setShortening(true, lightStartTime: lightStartTime)
++        live.textEffect.startProcessingLight(text: live.text.string, location: 0, startTime: lightStartTime)
++        self.runLiveShortening(live)
++    }
++
++    private func runLiveShortening(_ live: Live) {
++        guard let panel = self.panel, let context = panel.context, self.live === live, case let .audio(draft)? = panel.presentationInterfaceState?.interfaceState.mediaDraftState, let path = context.engine.resources.completedResourcePath(id: EngineMediaResource.Id(draft.resource.id)) else {
++            self.stopLiveShortening(live, outcome: .failed)
++            return
++        }
++        let transcript = live.transcript
++        let trimRange = live.trimRange
++        let text = chatInputDictationKeptText(transcript, trimRange: trimRange)
++        guard !text.isEmpty else {
++            self.stopLiveShortening(live, outcome: .nothingToCut)
++            return
++        }
++        // The AI's clean copy of the text shown; without AI, or when it fails, Shorten's own rules decide what goes.
++        let cleaned: Signal<String?, NoError>
++        if panel.isAIEnabled {
++            cleaned = context.engine.messages.composeMessageWithAI(text: text, entities: [], changeStyle: .standard("voice"))
++            |> map { text, _ -> String? in
++                return text
++            }
++            |> `catch` { _ -> Signal<String?, NoError> in
++                return .single(nil)
++            }
++        } else {
++            cleaned = .single(nil)
++        }
++        let duration = draft.duration
++        // Decoding the voice, cutting it and encoding it again takes a while: off the main queue.
++        let outcome: Signal<ChatInputDictationShortenOutcome, NoError> = cleaned
++        |> mapToSignal { cleanedText -> Signal<ChatInputDictationShortenOutcome, NoError> in
++            return Signal { subscriber in
++                let outcome: ChatInputDictationShortenOutcome
++                if let plan = chatInputDictationShortenPlan(transcript: transcript, cleanedText: cleanedText, trimRange: trimRange, duration: duration) {
++                    if let voice = chatInputDictationCutVoice(path: path, kept: plan.kept) {
++                        outcome = .shortened(plan, voice)
++                    } else {
++                        outcome = .failed
++                    }
++                } else {
++                    outcome = .nothingToCut
++                }
++                subscriber.putNext(outcome)
++                subscriber.putCompletion()
++                return EmptyDisposable
++            }
++            |> runOn(Queue.concurrentDefaultQueue())
++        }
++        live.shortenDisposable.set((outcome
++        |> deliverOnMainQueue).startStrict(next: { [weak self, weak live] outcome in
++            guard let self, let live, self.live === live else {
++                return
++            }
++            guard case let .shortened(plan, voice) = outcome else {
++                self.stopLiveShortening(live, outcome: outcome)
++                return
++            }
++            // The voice or its words changed meanwhile (the trim handles moved, the draft went or was replaced): what was
++            // cut is no longer what is there.
++            guard live.transcript == transcript, live.trimRange == trimRange, !live.isTrimming, case let .audio(current)? = self.panel?.presentationInterfaceState?.interfaceState.mediaDraftState, current.resource.fileId == draft.resource.fileId else {
++                self.stopLiveShortening(live, outcome: nil)
++                return
++            }
++            self.applyLiveShortening(live, plan: plan, voice: voice)
++        }))
++    }
++
++    /// The words that go are selected where they are; a moment later they lift off and dissolve as the rest closes up, and
++    /// the draft becomes the shorter voice. Once the words have landed, the transcript is the new voice's.
++    private func applyLiveShortening(_ live: Live, plan: ChatInputDictationShortenPlan, voice: ChatInputDictationShortenedVoice) {
++        live.didShorten = true
++        let transcript = live.transcript
++        self.setLiveHighlights(live, segments: plan.removed)
++        Queue.mainQueue().after(0.8, { [weak self, weak live] in
++            guard let self, let live, self.live === live else {
++                return
++            }
++            guard let panel = self.panel, let context = panel.context, let replaceVoiceDraft = panel.interfaceInteraction?.replaceVoiceDraft, live.transcript == transcript, !live.isTrimming else {
++                live.didShorten = false
++                self.setLiveHighlights(live, segments: [])
++                self.stopLiveShortening(live, outcome: nil)
++                return
++            }
++            let shown = chatInputDictationKeptSegments(transcript, trimRange: live.trimRange) ?? Set(0 ..< transcript.segments.count)
++            let kept = shown.subtracting(plan.removed)
++            self.deleteLiveWords(live, removed: plan.removed, keeping: kept)
++
++            // The draft is the new voice from here: its waveform and its length change as the words go. A new resource,
++            // so that the chat lets go of the recorder that still holds the voice as it was recorded (`replaceVoiceDraft`).
++            let resource = LocalFileMediaResource(fileId: Int64.random(in: Int64.min ... Int64.max), size: Int64(voice.data.count))
++            context.engine.resources.storeResourceData(id: EngineMediaResource.Id(resource.id), data: voice.data)
++            let audio = ChatInterfaceMediaDraftState.Audio(
++                resource: resource,
++                fileSize: Int32(voice.data.count),
++                duration: voice.duration,
++                waveform: AudioWaveform(bitstream: voice.waveform, bitsPerSample: 5),
++                trimRange: nil,
++                resumeData: voice.resumeData
++            )
++            replaceVoiceDraft(.audio(audio), panel.inputTextState, .animated(duration: 0.4, curve: .spring))
++            self.haptic.success()
++
++            // The words that stay glide to their new places (`reflowLiveText`) and land.
++            Queue.mainQueue().after(0.9, { [weak self, weak live] in
++                guard let self, let live, self.live === live else {
++                    return
++                }
++                // From here the words are the new voice's, at their times in it: its trim handles follow them.
++                live.transcript = chatInputDictationShortenedTranscript(transcript, kept: kept, plan: plan)
++                live.trimRange = nil
++                live.hasTrimFromHandles = false
++                live.trimReachedRecorder = true
++                live.draftDuration = voice.duration
++                self.showLiveText(live, crossfade: false)
++                self.stopLiveShortening(live, outcome: nil)
++                // Cut once: the voice is to the point now. The recording does not go on from a cut voice (the recognizer
++                // would hear the whole recording again, the words that went included).
++                live.card.setShortenShown(false, animated: true)
++                live.card.setRecordMoreShown(false, animated: true)
++            })
++        })
++    }
++
++    /// The light goes; `outcome` says why when nothing was cut.
++    private func stopLiveShortening(_ live: Live, outcome: ChatInputDictationShortenOutcome?) {
++        live.isShortening = false
++        live.shortenDisposable.set(nil)
++        live.textEffect.stopProcessingLight()
++        live.card.setShortening(false)
++        guard let outcome, let panel = self.panel, let strings = panel.presentationInterfaceState?.strings else {
++            return
++        }
++        let text: String
++        switch outcome {
++        case .shortened:
++            return
++        case .nothingToCut:
++            text = strings.Chat_Dictation_ShortenNothing
++            // Nothing to cut now is nothing to cut later: it goes.
++            live.card.setShortenShown(false, animated: true)
++        case .failed:
++            text = strings.Chat_Dictation_ShortenError
++        }
++        self.haptic.error()
++        panel.interfaceInteraction?.displayUndo(.info(title: nil, text: text, timeout: nil, customUndoText: nil))
++    }
++}
++
++/// The transcript of the shortened voice: the words kept, as the live card shows them, each at its time in the new voice.
++func chatInputDictationShortenedTranscript(_ transcript: ChatInputDictationSession.Transcript, kept: Set<Int>, plan: ChatInputDictationShortenPlan) -> ChatInputDictationSession.Transcript {
++    let built = chatInputDictationBuildText(transcript, kept: kept)
++    var segments: [ChatInputDictationSession.Transcript.Segment] = []
++    for index in kept.sorted() {
++        guard let range = built.wordRanges[index] else {
++            continue
++        }
++        let segment = transcript.segments[index]
++        segments.append(ChatInputDictationSession.Transcript.Segment(
++            range: range,
++            start: chatInputDictationShortenedTime(segment.start, kept: plan.kept),
++            end: chatInputDictationShortenedTime(segment.end, kept: plan.kept)
++        ))
++    }
++    return ChatInputDictationSession.Transcript(finalized: built.text, volatile: "", segments: segments)
++}
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+index bacb57f896..21b80984cd 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+@@ -4833,10 +4833,16 @@ extension ChatControllerImpl {
+             guard let self else {
+                 return
+             }
++            // A voice draft made anew in place of the one there (Shorten cut its voice): the paused recorder still holds
++            // the voice as it was recorded, and goes as it goes with the draft.
++            var isNewVoice = false
++            if case let .audio(previous)? = self.presentationInterfaceState.interfaceState.mediaDraftState, case let .audio(audio)? = mediaDraft, audio.resource.fileId != previous.resource.fileId {
++                isNewVoice = true
++            }
+             self.updateChatPresentationInterfaceState(transition: transition, interactive: true, {
+                 $0.updatedInterfaceState { $0.withUpdatedMediaDraftState(mediaDraft).withUpdatedEffectiveInputState(textState) }
+             })
+-            if mediaDraft == nil, self.audioRecorderValue != nil {
++            if mediaDraft == nil || isNewVoice, self.audioRecorderValue != nil {
+                 // A paused recording's draft keeps its recorder here (for resuming), and a new recording only starts
+                 // once there is none: the draft is gone, so is the recorder. The dictation keeps its own reference for
+                 // Undo, which brings back the draft, and resuming from that draft makes a new recorder from its data.
